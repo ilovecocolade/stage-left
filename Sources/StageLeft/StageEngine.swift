@@ -11,13 +11,25 @@ final class StageEngine {
     private let prefs: Preferences
     private var tucked: [CGWindowID: TuckedWindow] = [:]
     private var evaluating = false
-    /// The window each display was last working in, so a display can be staged
+
+    // Each desktop of a staged screen is a stage of its own, with its own
+    // window on stage and its own strip. The per-stage state below is keyed by
+    // `stageKey`: the screen and the desktop it is showing.
+
+    /// The window each stage was last working in, so a stage can be set up
     /// without waiting for the user to click something on it.
     private var lastLead: [String: CGWindowID] = [:]
     /// The same windows' Accessibility elements, to recognise one closing.
     private var leadElements: [String: AXUIElement] = [:]
+    /// Which desktop each screen is showing, as of the last pass or strip
+    /// refresh. Nil if macOS's desktops cannot be read, when each screen is
+    /// a single stage.
+    private var spaces: Spaces.Layout?
 
     private(set) var isRunning = false
+    /// Set while a saved screen setup is being put back, so staging does not
+    /// tuck windows away as they are moved.
+    private var isSuspended = false
 
     /// Windows the user has linked to go on and off stage together.
     let links = WindowLinks()
@@ -26,7 +38,7 @@ final class StageEngine {
     /// around: where the link button goes.
     private(set) var focusedStage: (window: ManagedWindow, display: Display)?
 
-    /// The windows on stage on each managed display, as of the last pass.
+    /// The windows on each stage, as of the last pass.
     private var stageWindows: [String: [ManagedWindow]] = [:]
 
     /// Screens whose Space in front is a full-screen app, as last checked.
@@ -37,11 +49,10 @@ final class StageEngine {
     /// anything is tucked, so do Space changes and the strip's own rechecks.
     private(set) var fullScreenDisplays: Set<String> = []
 
-    /// Managed screens whose staged window has left — closed, minimised, its
-    /// app hidden or quit, or gone full screen — with nothing else on stage.
-    /// The strip stays on such a desktop as the way back to the tucked
-    /// windows, but does not follow you onto some other, empty desktop.
-    private(set) var emptiedStages: Set<String> = []
+    /// Stages whose window has left — closed, minimised, its app hidden or
+    /// quit, or gone full screen — with nothing else on stage. The strip stays
+    /// on such a desktop as the way back to the tucked windows.
+    private var emptiedStages: Set<String> = []
 
     /// Fires after any change the strip or menu should reflect.
     var onStateChange: (() -> Void)?
@@ -65,6 +76,29 @@ final class StageEngine {
         evaluate()
     }
 
+    /// Holds staging still until `resume`.
+    func suspend() { isSuspended = true }
+
+    /// Brings back tucked windows that a screen setup being put back sends to
+    /// another screen. They belong on show there, or in that screen's strip,
+    /// not hidden in the strip of the screen they left. Returns whether any
+    /// came back.
+    @discardableResult
+    func untuck(movingTo destinations: [CGWindowID: String]) -> Bool {
+        var any = false
+        for (id, displayID) in destinations {
+            guard let window = tucked[id], window.homeDisplayID != displayID else { continue }
+            any = restore(id, activate: false) || any
+        }
+        return any
+    }
+
+    /// Lets staging go on, and stages what has changed meanwhile.
+    func resume() {
+        isSuspended = false
+        evaluate()
+    }
+
     func stop() {
         guard isRunning else { return }
         isRunning = false
@@ -74,10 +108,12 @@ final class StageEngine {
 
     // MARK: - Queries
 
+    /// The windows tucked away from the desktop this display is showing.
+    ///
     /// By app name, except that linked windows sit together, in the place of
     /// the first of them.
     func tuckedWindows(on display: Display) -> [TuckedWindow] {
-        let here = tucked.values.filter { $0.homeDisplayID == display.id }
+        let here = tucked.values.filter { $0.homeDisplayID == display.id && isOnShownSpace($0, of: display) }
         var anchor: [CGWindowID: String] = [:]
         for window in here {
             guard let key = links.groupKey(of: window.id) else { continue }
@@ -100,7 +136,7 @@ final class StageEngine {
     /// window itself: what it can be linked with.
     func linkCandidates(for window: CGWindowID) -> [(id: CGWindowID, pid: pid_t, appName: String, title: String)] {
         guard let stage = focusedStage, stage.window.id == window else { return [] }
-        let visible = (stageWindows[stage.display.id] ?? []).map { (id: $0.id, pid: $0.pid, appName: $0.appName, title: $0.title) }
+        let visible = (stageWindows[stageKey(stage.display)] ?? []).map { (id: $0.id, pid: $0.pid, appName: $0.appName, title: $0.title) }
         let away = tuckedWindows(on: stage.display).map { (id: $0.id, pid: $0.pid, appName: $0.appName, title: $0.title) }
         return (visible + away).filter { $0.id != window }
     }
@@ -124,7 +160,7 @@ final class StageEngine {
     /// button was used.
     private func restage(around window: CGWindowID) {
         if let stage = focusedStage, stage.window.id == window {
-            lastLead[stage.display.id] = window
+            lastLead[stageKey(stage.display)] = window
         }
         evaluate()
     }
@@ -137,15 +173,41 @@ final class StageEngine {
 
     var tuckedCount: Int { tucked.count }
 
-    /// The window this display is currently staged around, if any.
+    /// The window the desktop this display is showing is staged around, if any.
     func leadWindow(on display: Display) -> CGWindowID? {
-        lastLead[display.id]
+        lastLead[stageKey(display)]
+    }
+
+    /// Whether the window the shown desktop was staged around has left it.
+    func isEmptied(_ display: Display) -> Bool {
+        emptiedStages.contains(stageKey(display))
+    }
+
+    /// Re-reads which desktop each screen is showing. The strip calls this on
+    /// every refresh, so it lists the right desktop's windows after a swipe.
+    func refreshSpaces() {
+        spaces = Spaces.layout(of: Display.connected)
+    }
+
+    /// The display and the desktop it is showing; just the display when the
+    /// desktops cannot be read.
+    private func stageKey(_ display: Display) -> String {
+        spaces?.current[display.id].map { "\(display.id) \($0)" } ?? display.id
+    }
+
+    /// Whether a tucked window belongs to the desktop its display is showing.
+    /// A desktop that has since been closed leaves its windows to the one in
+    /// front, or they would be in no strip at all.
+    private func isOnShownSpace(_ window: TuckedWindow, of display: Display) -> Bool {
+        guard let home = window.homeSpace, let spaces, let shown = spaces.current[display.id]
+        else { return true }
+        return home == shown || !spaces.all.contains(home)
     }
 
     // MARK: - The main loop
 
     func evaluate() {
-        guard isRunning, Accessibility.isTrusted, !evaluating else { return }
+        guard isRunning, Accessibility.isTrusted, !evaluating, !isSuspended else { return }
         evaluating = true
         defer { evaluating = false }
 
@@ -153,6 +215,7 @@ final class StageEngine {
 
         let displays = Display.connected
         let managed = managed(among: displays)
+        spaces = Spaces.layout(of: displays)
 
         // Anything belonging to a display we no longer manage comes straight
         // back. Snapshot first — restoring mutates what we are reading.
@@ -190,10 +253,29 @@ final class StageEngine {
         // An app that turned regular after launching is only caught here.
         AXObserverCenter.shared.watch(apps)
         let fullScreenApps = WindowScanner.fullScreenApps(of: apps, among: displays, in: snapshot)
-        let fullScreen = Set(fullScreenApps.keys)
+        let fullScreen = Set(fullScreenApps.keys).union(displaysShowingFullScreenSpace(displays))
         fullScreenDisplays = fullScreen
         settleUnhiddenApps(fullScreen: fullScreenApps)
 
+        // A popup, dialog or system prompt has focus: the Touch ID box, a
+        // password manager's popup, an app's alert. Hold every stage still until
+        // it is dealt with. Staging around it would tuck away the very window
+        // that asked for it, and hiding its own app would close it.
+        if !WindowScanner.focusIsOnPopup(focused, in: snapshot) {
+            stage(managed, among: displays, snapshot: snapshot, apps: apps,
+                  fullScreen: fullScreen, focused: focused)
+        }
+
+        persist()
+        reconcileHiddenApps()
+        onStateChange?()
+    }
+
+    /// Picks each staged screen's window on stage, brings back what goes with
+    /// it and tucks away the rest.
+    private func stage(_ managed: [Display], among displays: [Display],
+                       snapshot: WindowScanner.Snapshot, apps: [NSRunningApplication],
+                       fullScreen: Set<String>, focused: ManagedWindow?) {
         // Only windows on the Space in front take part. Accessibility can name
         // one that is not: the focused window may be full screen on another
         // Space, and staging around that would empty this desktop.
@@ -201,7 +283,6 @@ final class StageEngine {
             .filter { tucked[$0.id] == nil && snapshot.onScreenIDs.contains($0.id) }
         let order = snapshot.frontToBackOrder
         let onStage = focused.flatMap { snapshot.onScreenIDs.contains($0.id) ? $0 : nil }
-            .map { stageWindow(for: $0, among: visible, order: order) }
         let focusedDisplay = onStage.flatMap { Geometry.display(containing: $0.axFrame, among: displays) }
 
         for display in managed {
@@ -209,6 +290,7 @@ final class StageEngine {
             // it frontmost on this display. It is not a stage, so leave the
             // display's remembered lead alone and change nothing.
             guard !fullScreen.contains(display.id) else { continue }
+            let key = stageKey(display)
 
             let onDisplay = visible.filter {
                 Geometry.display(containing: $0.axFrame, among: displays)?.id == display.id
@@ -221,7 +303,7 @@ final class StageEngine {
             let lead: ManagedWindow?
             if let onStage, focusedDisplay?.id == display.id {
                 lead = onStage
-            } else if let remembered = lastLead[display.id],
+            } else if let remembered = lastLead[key],
                       let match = onDisplay.first(where: { $0.id == remembered }) {
                 lead = match
             } else {
@@ -229,17 +311,16 @@ final class StageEngine {
             }
 
             guard let lead else {
-                if Self.hasLeft(leadElements[display.id]) {
-                    emptiedStages.insert(display.id)
+                if Self.hasLeft(leadElements[key]) {
+                    emptiedStages.insert(key)
                 } else {
-                    emptiedStages.remove(display.id)
+                    emptiedStages.remove(key)
                 }
                 continue
             }
-            emptiedStages.remove(display.id)
-            lastLead[display.id] = lead.id
-            leadElements[display.id] = lead.element
-            // No link button while a popup has focus: it belongs to the window.
+            emptiedStages.remove(key)
+            lastLead[key] = lead.id
+            leadElements[key] = lead.element
             if lead.id == focused?.id { focusedStage = (lead, display) }
 
             var keep: Set<CGWindowID> = [lead.id]
@@ -250,32 +331,13 @@ final class StageEngine {
             // A linked window goes wherever its partners go, so an app's other
             // windows kept above bring theirs too. Iterates a copy of `keep`.
             for id in keep { keep.formUnion(links.group(of: id)) }
-            stageWindows[display.id] = onDisplay.filter { keep.contains($0.id) }
+            stageWindows[key] = onDisplay.filter { keep.contains($0.id) }
 
             for window in tuckedWindows(on: display) where keep.contains(window.id) {
                 restore(window.id, activate: false)
             }
             takeOffStage(on: display, keeping: keep, candidates: onDisplay, allVisible: visible)
         }
-
-        persist()
-        reconcileHiddenApps()
-        onStateChange?()
-    }
-
-    /// The window to stage around while `focused` has focus.
-    ///
-    /// A dialog, alert or floating panel takes focus without being a window
-    /// Stage Left moves. Staging around it would keep only the popup's own app
-    /// and send the windows linked to that app's window into the strip, so the
-    /// stage stays with the app's window: the one already staged, or failing
-    /// that its frontmost. An app with no such window stages around the popup.
-    private func stageWindow(for focused: ManagedWindow, among visible: [ManagedWindow],
-                             order: [CGWindowID: Int]) -> ManagedWindow {
-        guard Accessibility.subrole(focused.element) != kAXStandardWindowSubrole as String else { return focused }
-        let own = visible.filter { $0.pid == focused.pid }
-        if let staged = own.first(where: { lastLead.values.contains($0.id) }) { return staged }
-        return own.min { (order[$0.id] ?? .max) < (order[$1.id] ?? .max) } ?? focused
     }
 
     /// Re-reads which managed screens show a full-screen app, for the strip.
@@ -285,6 +347,15 @@ final class StageEngine {
         let managed = managed(among: displays)
         fullScreenDisplays = managed.isEmpty ? [] : WindowScanner.displaysWithFullScreenWindow(
             of: snapshot.apps(on: managed), among: displays, in: snapshot)
+            .union(displaysShowingFullScreenSpace(displays))
+    }
+
+    /// Screens whose desktop in front is a full-screen app's, as macOS's own
+    /// list of desktops has it. Asking each app's windows misses an app that
+    /// is still settling into full screen; this does not.
+    private func displaysShowingFullScreenSpace(_ displays: [Display]) -> Set<String> {
+        guard let spaces else { return [] }
+        return Set(displays.filter { spaces.current[$0.id].map(spaces.fullScreen.contains) ?? false }.map(\.id))
     }
 
     /// Whether an element is a window Stage Left is staging around or has
@@ -346,10 +417,7 @@ final class StageEngine {
             if fullScreen[window.homeDisplayID]?.contains(window.pid) == true, Self.stillExists(window),
                AXUIElementSetAttributeValue(window.element, kAXMinimizedAttribute as CFString,
                                             kCFBooleanTrue) == .success {
-                tucked[id] = TuckedWindow(id: window.id, pid: window.pid, element: window.element,
-                                          appName: window.appName, title: window.title,
-                                          bundleID: window.bundleID, homeDisplayID: window.homeDisplayID,
-                                          method: .minimized, tuckedAt: Date())
+                tucked[id] = window.retucked(by: .minimized)
             } else {
                 tucked.removeValue(forKey: id)
             }
@@ -391,10 +459,15 @@ final class StageEngine {
             let keepsSomethingHere = windowsHere.contains { keep.contains($0.id) }
             let hasWindowsElsewhere = allVisible.contains { $0.pid == pid && !idsHere.contains($0.id) }
 
-            // Hiding is instant and animation-free, but it takes every window
-            // with it — so only when the app is entirely on this display and is
-            // keeping nothing on stage.
+            // Hiding is instant and animation-free, and takes the app's popups
+            // and panels with it, which minimising cannot reach. But it takes
+            // every window with it — so only when the app is keeping nothing on
+            // stage and has no window on another screen or another desktop,
+            // whose stage would lose it. A full-screen window elsewhere does
+            // not count: swiping to it brings the app back, and
+            // settleUnhiddenApps minimises the rest out of sight.
             if !keepsSomethingHere, !hasWindowsElsewhere,
+               !hasWindowsOnOtherDesktops(pid, than: spaces?.current[display.id]),
                let app = NSRunningApplication(processIdentifier: pid) {
                 // The return value of hide() is not dependable; the state change is.
                 app.hide()
@@ -405,6 +478,25 @@ final class StageEngine {
                 }
             }
         }
+    }
+
+    /// Whether the app has a window on an ordinary desktop other than `space`,
+    /// on any screen. Only asked when about to hide an app, one window at a time.
+    private func hasWindowsOnOtherDesktops(_ pid: pid_t, than space: Spaces.SpaceID?) -> Bool {
+        guard let space else { return false }
+        let fullScreen = spaces?.fullScreen ?? []
+        let listed = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements],
+                                                kCGNullWindowID) as? [[String: Any]] ?? []
+        for entry in listed where (entry[kCGWindowOwnerPID as String] as? pid_t) == pid {
+            guard (entry[kCGWindowLayer as String] as? Int) == 0,
+                  let bounds = entry[kCGWindowBounds as String] as? [String: CGFloat],
+                  (bounds["Width"] ?? 0) > 80, (bounds["Height"] ?? 0) > 80,
+                  let id = entry[kCGWindowNumber as String] as? CGWindowID,
+                  let on = Spaces.spaces(of: id)?.subtracting(fullScreen), !on.isEmpty
+            else { continue }
+            if !on.contains(space) { return true }
+        }
+        return false
     }
 
     private func minimize(_ window: ManagedWindow) -> Bool {
@@ -421,6 +513,7 @@ final class StageEngine {
             title: window.title,
             bundleID: NSRunningApplication(processIdentifier: window.pid)?.bundleIdentifier,
             homeDisplayID: display.id,
+            homeSpace: spaces?.current[display.id],
             method: method,
             tuckedAt: Date())
     }

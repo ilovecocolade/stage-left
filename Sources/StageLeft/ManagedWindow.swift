@@ -44,12 +44,22 @@ struct TuckedWindow {
     let title: String
     let bundleID: String?
     let homeDisplayID: String
+    /// The desktop it was taken from, so it is listed only in that desktop's
+    /// strip. Nil when macOS's desktops could not be read.
+    let homeSpace: Spaces.SpaceID?
     let method: TuckMethod
     /// When it was taken off stage. Hiding and minimising are both
     /// asynchronous, so the system still reports the window as visible for a
     /// moment afterwards; without this the engine would decide it had come back
     /// and immediately tuck it again, in a loop.
     let tuckedAt: Date
+
+    /// The same window, taken off stage again by another method.
+    func retucked(by method: TuckMethod) -> TuckedWindow {
+        TuckedWindow(id: id, pid: pid, element: element, appName: appName, title: title,
+                     bundleID: bundleID, homeDisplayID: homeDisplayID, homeSpace: homeSpace,
+                     method: method, tuckedAt: Date())
+    }
 
     /// Falls back to the bundle's icon on disk: a running application reports
     /// no icon for a moment while it is being hidden, and the strip would then

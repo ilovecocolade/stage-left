@@ -45,6 +45,15 @@ final class WindowLinks {
         save()
     }
 
+    /// Every group, for saving with a screen setup.
+    var allGroups: [Set<CGWindowID>] { groups }
+
+    /// Puts back a screen setup's groups in place of the current ones.
+    func replace(with saved: [Set<CGWindowID>]) {
+        groups = saved.filter { $0.count > 1 }
+        save()
+    }
+
     /// Drops windows that no longer exist. Asks the window server about every
     /// window on every Space, including hidden and minimised ones.
     func prune() {

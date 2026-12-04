@@ -155,6 +155,21 @@ enum WindowScanner {
     }
     #endif
 
+    /// Whether focus is on something other than an ordinary window: a system
+    /// prompt such as the Touch ID box, a menu bar app's panel, or an app's
+    /// own dialog, alert or popup.
+    static func focusIsOnPopup(_ focused: ManagedWindow?, in snapshot: Snapshot) -> Bool {
+        guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != ownPID
+        else { return false }
+        // The Touch ID box, password prompts and menu bar apps' panels belong
+        // to apps with no Dock icon, which `focusedWindow` does not report.
+        if app.activationPolicy != .regular { return true }
+        // A window that is not on screen is the desktop, or on another Space:
+        // not a popup in front of you.
+        guard let focused, snapshot.onScreenIDs.contains(focused.id) else { return false }
+        return Accessibility.subrole(focused.element) != kAXStandardWindowSubrole as String
+    }
+
     /// The window the user is actually working in.
     static func focusedWindow() -> ManagedWindow? {
         guard let app = NSWorkspace.shared.frontmostApplication,

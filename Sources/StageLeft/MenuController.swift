@@ -16,6 +16,7 @@ final class MenuController: NSObject, NSMenuDelegate {
     private let settings = SettingsWindowController()
     private let dock = DockController()
     private let linkButton = LinkButtonController()
+    private lazy var setups = SetupManager(preferences: prefs, engine: engine)
 
     private static let hotKeyDigits = [kVK_ANSI_1, kVK_ANSI_2, kVK_ANSI_3, kVK_ANSI_4,
                                        kVK_ANSI_5, kVK_ANSI_6, kVK_ANSI_7, kVK_ANSI_8, kVK_ANSI_9]
@@ -75,6 +76,7 @@ final class MenuController: NSObject, NSMenuDelegate {
 
         defer { updateDock() }
 
+        setups.start()
         if Accessibility.isTrusted {
             engine.start()
             #if DEBUG
@@ -142,7 +144,11 @@ final class MenuController: NSObject, NSMenuDelegate {
                 self.publishControlState()
             },
             restoreAll: { [weak self] in self?.restoreEverything() },
-            tuckedCount: { [weak self] in self?.engine.tuckedCount ?? 0 }))
+            tuckedCount: { [weak self] in self?.engine.tuckedCount ?? 0 },
+            setupSummary: { [weak self] in self?.setups.summary ?? "" },
+            hasSavedSetup: { [weak self] in self?.setups.hasSavedLayout ?? false },
+            saveSetup: { [weak self] in self?.setups.saveNow() },
+            restoreSetup: { [weak self] in self?.setups.restoreNow() }))
     }
 
     // MARK: - State
@@ -175,6 +181,7 @@ final class MenuController: NSObject, NSMenuDelegate {
     @objc private func screensChanged() {
         reloadDisplays()
         refreshIcon()
+        setups.screensChanged()
         pendingScreenPass?.cancel()
         let work = DispatchWorkItem { [weak self] in self?.engine.evaluate() }
         pendingScreenPass = work
@@ -227,6 +234,8 @@ final class MenuController: NSObject, NSMenuDelegate {
         }
         let snapshot = WindowScanner.snapshot()
         defer { updateLinkButton(snapshot) }
+        // Each desktop has its own strip: after a swipe, list the new one's.
+        engine.refreshSpaces()
 
         // Show a strip only where its own stage is: beside the window it is
         // staged around, while that window is on the desktop in front of you,
@@ -241,7 +250,7 @@ final class MenuController: NSObject, NSMenuDelegate {
                     let leadOnScreen = engine.leadWindow(on: display)
                         .map { snapshot.onScreenIDs.contains($0) } ?? false
                     if leadOnScreen { return showing.contains(display.id) }
-                    return !showing.contains(display.id) && engine.emptiedStages.contains(display.id)
+                    return !showing.contains(display.id) && engine.isEmptied(display)
                 }
                 .map { (display: $0, windows: engine.tuckedWindows(on: $0)) }
         }
@@ -520,6 +529,8 @@ final class MenuController: NSObject, NSMenuDelegate {
         if environment["STAGELEFT_FSTEST"] != nil { FullScreenSurvey.run() }
         if environment["STAGELEFT_LINKTEST"] != nil { LinkTest.run(engine: engine) }
         if environment["STAGELEFT_POPUPTEST"] != nil { PopupTest.run(engine: engine) }
+        if environment["STAGELEFT_SETUPTEST"] != nil { SetupTest.run(setups: setups) }
+        if environment["STAGELEFT_PROMPTTEST"] != nil { PromptTest.run(engine: engine) }
         if let target = environment["STAGELEFT_STRANDTEST"] { StrandTest.run(appNamed: target) }
         if environment["STAGELEFT_STRIPDUMP"] != nil {
             Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
@@ -527,6 +538,15 @@ final class MenuController: NSObject, NSMenuDelegate {
                 FileHandle.standardError.write(Data("strip:\n\(self.strip.report())\n".utf8))
             }
         }
+    }
+
+    private func desktopsReport() -> String {
+        guard let layout = Spaces.layout(of: displays) else { return "unreadable, one stage per screen" }
+        return displays.map { display in
+            let shown = layout.current[display.id].map(String.init) ?? "?"
+            let count = layout.ordered[display.id]?.count ?? 0
+            return "\(display.name) showing \(shown) of \(count)"
+        }.joined(separator: ", ")
     }
 
     private func fullScreenReport() -> String {
@@ -546,6 +566,7 @@ final class MenuController: NSObject, NSMenuDelegate {
               apple stage manager: \(StageManager.isEnabled ? "ON (conflicts)" : "off")
               staging master switch: \(SharedState.isStaging ? "on" : "off")
               full-screen displays: \(fullScreenReport())
+              desktops: \(desktopsReport())
               screens: \(displays.map { "\($0.name)=\(prefs.state(for: $0) ? "managed" : "free")" }.joined(separator: ", "))
 
             """

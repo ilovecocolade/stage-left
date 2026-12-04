@@ -27,6 +27,13 @@ and collects nothing.
   on that screen. Linked windows stay on stage together and go into the strip
   together, as one tile with their icons fanned like cards. "Unlink this window"
   keeps it on stage and sends the rest of its group to the strip.
+- **A stage on every desktop.** Each desktop of a staged screen has its own
+  window on stage and its own strip, so swiping between desktops swaps between
+  sets of apps.
+- **Saved screen setups.** Window sizes and positions, linked windows and
+  full-screen apps are saved for each set of screens — the laptop on its own,
+  say, and the laptop at a desk with two monitors — and put back when you plug
+  in or unplug.
 - **Remembers each monitor.** Settings are tied to the physical display, so a
   monitor keeps its setting when you unplug and reconnect it. A monitor Stage Left
   has never seen starts unselected — handy if you move between desks.
@@ -156,7 +163,9 @@ Stage Left from anywhere.
 
 Stage Left makes no network connections and has no analytics. It stores its
 settings in its own preferences and a lock file in
-`~/Library/Application Support/Stage Left`. It changes
+`~/Library/Application Support/Stage Left`. Saved screen setups keep each
+window's app, title and place in those preferences, on this Mac only; turning
+off "Remember each screen setup" deletes them. It changes
 two system settings, and only when asked: Apple's Stage Manager switch (when you
 tell it to turn Stage Manager off) and the Dock's auto-hide (when "Hide the Dock
 while staging" is on — your own value is saved and put back).
@@ -220,6 +229,54 @@ for a click. Each screen keeps whatever it was last used for; on a screen
 Stage Left has not seen used, it keeps the frontmost window, which the window
 server already tracks in stacking order. Windows brought back any other way —
 the Dock, ⌘-Tab, Mission Control — drop out of the strip too.
+
+Popups never become the stage. While focus is on a dialog, alert or floating
+panel (any window whose subrole is not `AXStandardWindow`), or on an app with no
+Dock icon — the Touch ID box, password prompts, menu bar apps' panels — every
+stage is held as it is: nothing is brought back or tucked away until focus
+returns to an ordinary window. Staging around a popup would tuck away the very
+window that asked for it, and hiding the popup's own app would close it.
+
+### A stage on every desktop
+
+macOS has no public way to ask which desktop (Space) a screen is showing or a
+window is on, so `Spaces.swift` asks the window server's private interface
+(`SLSCopyManagedDisplaySpaces`, `SLSCopySpacesForWindows`), as window managers
+such as yabai do. Each stage is keyed by the screen and the desktop it is
+showing; a tucked window remembers the desktop it came from and is listed only
+in that desktop's strip. A desktop that is closed hands its windows to the one
+in front.
+
+Hiding an app takes its windows off every desktop at once, and activating it
+brings them all back. So an app with a window on another ordinary desktop is
+minimised instead, though minimising cannot reach its popups, such as a browser
+extension's. A full-screen window elsewhere does not stop hiding: swiping to it
+brings the app back, and the rest are then minimised out of sight. If the interface is missing — a future macOS
+could remove it — every lookup returns nil and each screen is a single stage, as
+before.
+
+### Saved screen setups
+
+`Setups.swift` keys a layout by the set of connected screens. While that set
+stays connected it is saved every 10 seconds, from the window server alone:
+each window's screen, its frame relative to that screen, whether it is on a
+full-screen Space, and the linked groups. Windows that are minimised or hidden
+keep their last saved place. Saving waits until the screens have been steady for
+8 seconds, and checks the window server agrees on how many there are, so
+the windows macOS shuffles while a monitor comes or goes never overwrite a good
+layout.
+
+Three seconds after the screens change to a set with a saved layout, it is put
+back, with staging held still meanwhile: windows tucked into the strip of a
+screen they are leaving come out; windows that should not be full screen, or are
+full screen on the wrong screen, leave it; every other window goes to its
+screen, position and size; then the full-screen ones go back, one at
+a time while macOS animates each. Windows on desktops not in front are not in
+the Accessibility window list, so they are reached by asking the app for its
+elements by number (`_AXUIElementCreateWithRemoteToken`), as AltTab does. A
+window closed since is matched by app and title, so an app quit and reopened
+mostly finds its place. macOS does not let another app move a normal window
+between desktops, so that part of a layout is not restored.
 
 ### The strip and Spaces
 
@@ -325,7 +382,9 @@ to a release build with a plain `./build.sh`.
 | `STAGELEFT_LIVETEST=1` | Stages a real screen for a moment, then restores it |
 | `STAGELEFT_FSTEST=1` | Lists windows macOS reports as full screen |
 | `STAGELEFT_LINKTEST=1` | Links the staged window with one from the strip, then unlinks it |
+| `STAGELEFT_SETUPTEST=1` | Saves this screen setup, moves a PopTest window, restores and checks it returned; needs `Tools/popup-helper.swift partner` running |
 | `STAGELEFT_POPUPTEST=1` | Checks a popup in a linked app keeps the group on stage; needs `Tools/popup-helper.swift` running |
+| `STAGELEFT_PROMPTTEST=1` | Checks a popup from an app with no window on stage, or with no Dock icon, leaves the stage alone; needs `Tools/popup-helper.swift prompt` or `agent` running |
 | `STAGELEFT_STRIPDUMP=1` | Reports every strip tile's icon and opacity every 2s |
 | `STAGELEFT_STRANDTEST=A,B` | Fault injection: hides app A (recorded) and B (not), then exits without cleaning up |
 | `STAGELEFT_RESCUE=list` | Lists every minimised window |
@@ -344,6 +403,8 @@ Quit the running copy first, or the second launch will hand over to it.
 | `Sources/StageLeft/Geometry.swift` | The AppKit ↔ Accessibility coordinate flip |
 | `Sources/StageLeft/Display.swift` | Screens, identified by stable UUID |
 | `Sources/StageLeft/Preferences.swift` | Per-screen and app settings |
+| `Sources/StageLeft/Spaces.swift` | Which desktop each screen shows and each window is on |
+| `Sources/StageLeft/Setups.swift` | Saves and restores a layout for each set of screens |
 | `Sources/StageLeft/StripController.swift` | The strip of tucked windows |
 | `Sources/StageLeft/MenuController.swift` | Menu bar item, hotkeys and app wiring |
 | `Sources/StageLeft/SettingsWindow.swift` | The settings window |
@@ -356,7 +417,7 @@ Quit the running copy first, or the second launch will hand over to it.
 | `Sources/StageLeft/*Test.swift`, `Rescue.swift`, `FullScreenSurvey.swift` | Diagnostics above |
 | `Extension/` | The Control Centre button |
 | `Tools/make-icon.swift` | Draws the app icon: `swift Tools/make-icon.swift` |
-| `Tools/popup-helper.swift` | Stand-in app that opens a popup, for `STAGELEFT_POPUPTEST` |
+| `Tools/popup-helper.swift` | Stand-in app that opens a popup, for the popup, prompt and setup checks |
 
 ## Licence
 

@@ -12,6 +12,7 @@ final class Preferences {
         static let menuBar = "showsMenuBarIcon"
         static let hidesDock = "hidesDockWhileStaging"
         static let linkButton = "showsLinkButton"
+        static let setups = "remembersSetups"
     }
 
     private let defaults = UserDefaults.standard
@@ -71,6 +72,16 @@ final class Preferences {
             return defaults.bool(forKey: Key.linkButton)
         }
         set { defaults.set(newValue, forKey: Key.linkButton) }
+    }
+
+    /// Whether each set of screens keeps its own window layout, saved as you
+    /// go and put back when the screens change.
+    var remembersSetups: Bool {
+        get {
+            if defaults.object(forKey: Key.setups) == nil { return true }
+            return defaults.bool(forKey: Key.setups)
+        }
+        set { defaults.set(newValue, forKey: Key.setups) }
     }
 
     /// The screen whose setting the global switch currently reflects.

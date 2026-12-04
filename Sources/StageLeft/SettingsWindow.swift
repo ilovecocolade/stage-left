@@ -17,6 +17,10 @@ final class SettingsWindowController {
         let changed: () -> Void
         let restoreAll: () -> Void
         let tuckedCount: () -> Int
+        let setupSummary: () -> String
+        let hasSavedSetup: () -> Bool
+        let saveSetup: () -> Void
+        let restoreSetup: () -> Void
     }
 
     func show(_ actions: Actions) {
@@ -84,6 +88,32 @@ private struct SettingsView: View {
                 .font(.callout)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+
+            Toggle("Remember each screen setup", isOn: toggle(
+                get: { actions.preferences.remembersSetups },
+                set: { actions.preferences.remembersSetups = $0 }))
+
+            Text("Window sizes, linked windows and full-screen apps are saved for each set of screens as you go, and put back when you plug in or unplug.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if actions.preferences.remembersSetups {
+                Text({ _ = revision; return actions.setupSummary() }())
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Button("Save Now") {
+                        actions.saveSetup()
+                        revision += 1
+                    }
+                    Button("Restore Now") {
+                        actions.restoreSetup()
+                        revision += 1
+                    }
+                    .disabled({ _ = revision; return !actions.hasSavedSetup() }())
+                }
+            }
 
             Toggle("Hide the Dock while staging", isOn: toggle(
                 get: { actions.preferences.hidesDockWhileStaging },
