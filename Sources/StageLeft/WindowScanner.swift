@@ -30,13 +30,13 @@ enum WindowScanner {
 
         /// Other apps' on-screen windows larger than 80 points each way.
         /// Anything smaller is a palette, a badge or a status item.
-        private let windows: [(pid: pid_t, layer: Int, frame: CGRect)]
+        private let windows: [(id: CGWindowID, pid: pid_t, layer: Int, frame: CGRect)]
 
         fileprivate init() {
             let listed = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                     kCGNullWindowID) as? [[String: Any]] ?? []
             var order: [CGWindowID: Int] = [:]
-            var windows: [(pid: pid_t, layer: Int, frame: CGRect)] = []
+            var windows: [(id: CGWindowID, pid: pid_t, layer: Int, frame: CGRect)] = []
 
             for (index, entry) in listed.enumerated() {
                 guard let number = entry[kCGWindowNumber as String] as? CGWindowID else { continue }
@@ -49,7 +49,7 @@ enum WindowScanner {
                       let width = bounds["Width"], let height = bounds["Height"],
                       width > 80, height > 80
                 else { continue }
-                windows.append((pid, layer, CGRect(x: x, y: y, width: width, height: height)))
+                windows.append((number, pid, layer, CGRect(x: x, y: y, width: width, height: height)))
             }
 
             onScreenIDs = Set(order.keys)
@@ -66,6 +66,11 @@ enum WindowScanner {
         func displaysShowingWindows(among displays: [Display]) -> Set<String> {
             Set(windows.filter { $0.layer == 0 }
                 .compactMap { Geometry.display(containing: $0.frame, among: displays)?.id })
+        }
+
+        /// The display a window is on, or nil if it is not on screen.
+        func display(of id: CGWindowID, among displays: [Display]) -> Display? {
+            windows.first { $0.id == id }.flatMap { Geometry.display(containing: $0.frame, among: displays) }
         }
 
         /// The ordinary, visible apps with a window on these displays: the only

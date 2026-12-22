@@ -26,6 +26,14 @@ final class StageEngine {
     /// a single stage.
     private var spaces: Spaces.Layout?
 
+    /// When each app was asked to hide, until it has. That is at once as a
+    /// rule, but a busy app can take several seconds, and by then it may be
+    /// wanted back.
+    private var hiding: [pid_t: Date] = [:]
+    /// How long an app gets to hide before it is taken not to be going to.
+    private static let hidingPatience: TimeInterval = 30
+    private var hideObserver: NSObjectProtocol?
+
     private(set) var isRunning = false
     /// Set while a saved screen setup is being put back, so staging does not
     /// tuck windows away as they are moved.
@@ -50,9 +58,14 @@ final class StageEngine {
     private(set) var fullScreenDisplays: Set<String> = []
 
     /// Stages whose window has left — closed, minimised, its app hidden or
-    /// quit, or gone full screen — with nothing else on stage. The strip stays
-    /// on such a desktop as the way back to the tucked windows.
+    /// quit, gone full screen, or moved to another screen or desktop — with
+    /// nothing else on stage. The strip stays on such a desktop as the way back
+    /// to the tucked windows.
     private var emptiedStages: Set<String> = []
+
+    /// The focused window and each stage's, with the screen and desktop the
+    /// last pass found it on. See `restageIfMoved`.
+    private var placed: [(window: ManagedWindow, display: Display, stage: String)] = []
 
     /// Fires after any change the strip or menu should reflect.
     var onStateChange: (() -> Void)?
@@ -73,6 +86,13 @@ final class StageEngine {
             self?.isStaged(element) ?? false
         }
         AXObserverCenter.shared.start()
+        // No queue: delivered where it is posted, so it gets through while
+        // quitting holds the main queue.
+        hideObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didHideApplicationNotification, object: nil, queue: nil) { [weak self] note in
+            guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            self?.finishedHiding(app)
+        }
         evaluate()
     }
 
@@ -103,7 +123,34 @@ final class StageEngine {
         guard isRunning else { return }
         isRunning = false
         AXObserverCenter.shared.stop()
+        let hidden = tucked.values.filter { $0.method == .appHidden }
         restoreAll()
+
+        // Unhiding takes effect a moment after it is asked for, and not at all
+        // if Stage Left has quit by then. Half a second is typical, but macOS
+        // takes these requests in turn, so one app still busy hiding holds up
+        // all the rest.
+        func isAway(_ pid: pid_t) -> Bool {
+            isStillHiding(pid) || NSRunningApplication(processIdentifier: pid)?.isHidden == true
+        }
+        let deadline = Date().addingTimeInterval(12)
+        var askAgain = Date().addingTimeInterval(0.4)
+        while Date() < deadline, hidden.contains(where: { isAway($0.pid) }) {
+            // An app's hidden state is only updated while the run loop turns.
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.02))
+            // macOS ignores some requests, such as those made as the app in
+            // front closes. The usual retry waits for a main queue that quitting
+            // is holding.
+            guard Date() > askAgain else { continue }
+            askAgain = Date().addingTimeInterval(0.4)
+            for window in hidden {
+                guard let app = NSRunningApplication(processIdentifier: window.pid), app.isHidden else { continue }
+                app.unhide()
+            }
+        }
+        // Any that did not make it are for the next launch to bring back.
+        hiddenLedger = Set(hidden.filter { isAway($0.pid) }.compactMap(\.bundleID))
+        if let hideObserver { NSWorkspace.shared.notificationCenter.removeObserver(hideObserver) }
     }
 
     // MARK: - Queries
@@ -173,6 +220,8 @@ final class StageEngine {
 
     var tuckedCount: Int { tucked.count }
 
+    func isTucked(_ id: CGWindowID) -> Bool { tucked[id] != nil }
+
     /// The window the desktop this display is showing is staged around, if any.
     func leadWindow(on display: Display) -> CGWindowID? {
         lastLead[stageKey(display)]
@@ -230,6 +279,7 @@ final class StageEngine {
         guard !managed.isEmpty else {
             fullScreenDisplays = []
             emptiedStages = []
+            placed = []
             stageWindows = [:]
             persist()
             reconcileHiddenApps()
@@ -284,6 +334,8 @@ final class StageEngine {
         let order = snapshot.frontToBackOrder
         let onStage = focused.flatMap { snapshot.onScreenIDs.contains($0.id) ? $0 : nil }
         let focusedDisplay = onStage.flatMap { Geometry.display(containing: $0.axFrame, among: displays) }
+        placed = []
+        if let onStage, let focusedDisplay { placed.append((onStage, focusedDisplay, stageKey(focusedDisplay))) }
 
         for display in managed {
             // Swiping to a full-screen app puts it on its own Space and makes
@@ -311,7 +363,8 @@ final class StageEngine {
             }
 
             guard let lead else {
-                if Self.hasLeft(leadElements[key]) {
+                if let element = leadElements[key], let id = lastLead[key],
+                   hasLeft(id, element, from: display, among: displays) {
                     emptiedStages.insert(key)
                 } else {
                     emptiedStages.remove(key)
@@ -321,6 +374,7 @@ final class StageEngine {
             emptiedStages.remove(key)
             lastLead[key] = lead.id
             leadElements[key] = lead.element
+            placed.append((lead, display, key))
             if lead.id == focused?.id { focusedStage = (lead, display) }
 
             var keep: Set<CGWindowID> = [lead.id]
@@ -338,6 +392,32 @@ final class StageEngine {
             }
             takeOffStage(on: display, keeping: keep, candidates: onDisplay, allVisible: visible)
         }
+    }
+
+    /// Runs a pass if a stage's window, or the focused one, has been moved to
+    /// another screen or desktop. Returns whether the strips need nothing more:
+    /// a pass has refreshed them, or a drag is under way.
+    ///
+    /// Moving a window changes no focus, so no notification prompts a pass, and
+    /// watching every app for moves would run one after every drag. The strip
+    /// asks on each refresh instead. Its snapshot settles it for a window still
+    /// in place; only one that is not costs a question to its app.
+    func restageIfMoved(in snapshot: WindowScanner.Snapshot, among displays: [Display]) -> Bool {
+        let strays = placed.filter {
+            // Unplugging a screen or swiping between desktops brings its own pass.
+            $0.display.screen != nil && stageKey($0.display) == $0.stage
+                && snapshot.display(of: $0.window.id, among: displays)?.id != $0.display.id
+        }
+        guard !strays.isEmpty else { return false }
+        // Wait for the drop: a pass now would clear the stage of a screen the
+        // window is only passing over.
+        if NSEvent.pressedMouseButtons != 0 { return true }
+        // A desktop reveal takes windows off the screen too, but they have not
+        // gone anywhere.
+        guard strays.contains(where: { hasLeft($0.window.id, $0.window.element, from: $0.display, among: displays) })
+        else { return false }
+        evaluate()
+        return true
     }
 
     /// Re-reads which managed screens show a full-screen app, for the strip.
@@ -409,7 +489,7 @@ final class StageEngine {
     /// from another app's full-screen window can be on its way to the desktop
     /// to show the very window that would be minimised.
     private func settleUnhiddenApps(fullScreen: [String: Set<pid_t>]) {
-        for (id, window) in Array(tucked) where window.method == .appHidden {
+        for (id, window) in Array(tucked) where window.method == .appHidden && !isStillHiding(window.pid) {
             guard Date().timeIntervalSince(window.tuckedAt) > 1.5 || !Self.stillExists(window),
                   let app = NSRunningApplication(processIdentifier: window.pid), !app.isHidden
             else { continue }
@@ -424,8 +504,11 @@ final class StageEngine {
         }
     }
 
-    private static func hasLeft(_ element: AXUIElement?) -> Bool {
-        guard let element else { return false }
+    /// Whether a window is gone from the desktop a screen is showing. A desktop
+    /// reveal does not count: it sweeps windows aside, but Accessibility goes on
+    /// reporting them where they were, and they stay on their desktop.
+    private func hasLeft(_ id: CGWindowID, _ element: AXUIElement,
+                         from display: Display, among displays: [Display]) -> Bool {
         var pid: pid_t = 0
         guard AXUIElementGetPid(element, &pid) == .success,
               let app = NSRunningApplication(processIdentifier: pid),
@@ -435,7 +518,11 @@ final class StageEngine {
         if AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &role) == .invalidUIElement {
             return true
         }
-        return Accessibility.isMinimized(element) || Accessibility.isFullScreen(element)
+        if Accessibility.isMinimized(element) || Accessibility.isFullScreen(element) { return true }
+        if let frame = Accessibility.frame(element),
+           let now = Geometry.display(containing: frame, among: displays), now.id != display.id { return true }
+        guard let shown = spaces?.current[display.id], let on = Spaces.spaces(of: id), !on.isEmpty else { return false }
+        return !on.contains(shown)
     }
 
     private static func stillExists(_ window: TuckedWindow) -> Bool {
@@ -471,6 +558,7 @@ final class StageEngine {
                let app = NSRunningApplication(processIdentifier: pid) {
                 // The return value of hide() is not dependable; the state change is.
                 app.hide()
+                hiding[pid] = Date()
                 for window in windowsHere { record(window, on: display, method: .appHidden) }
             } else {
                 for window in leaving where minimize(window) {
@@ -478,6 +566,26 @@ final class StageEngine {
                 }
             }
         }
+    }
+
+    private func isStillHiding(_ pid: pid_t) -> Bool {
+        hiding[pid].map { Date().timeIntervalSince($0) < Self.hidingPatience } ?? false
+    }
+
+    /// An app has finished hiding. If it was wanted back before it had, asking
+    /// for it then did nothing, so ask now: it is in no strip, and nothing else
+    /// would bring it back. One hidden with Command-H is left alone.
+    private func finishedHiding(_ app: NSRunningApplication) {
+        let pid = app.processIdentifier
+        guard isStillHiding(pid) else { return }
+        hiding[pid] = nil
+        let windows = tucked.filter { $0.value.pid == pid && $0.value.method == .appHidden }
+        if windows.isEmpty {
+            app.unhide()
+            confirmUnhidden(pid: pid)
+        }
+        // Off stage as of now, not since it was asked.
+        for (id, window) in windows { tucked[id] = window.retucked(by: .appHidden) }
     }
 
     /// Whether the app has a window on an ordinary desktop other than `space`,

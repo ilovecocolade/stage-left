@@ -113,7 +113,10 @@ enum Accessibility {
         guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid), kAXWindowsAttribute as CFString,
                                             &listed) == .success
         else { return found }
-        for element in listed as? [AXUIElement] ?? [] {
+        // Not the toolbar strip a full-screen app keeps at the top of its
+        // Space. Windows of a hidden app can read as dialogs, so the test is
+        // for that strip's role rather than for ordinary windows.
+        for element in listed as? [AXUIElement] ?? [] where subrole(element) != kAXUnknownSubrole as String {
             if let id = windowID(element) { found[id] = element }
         }
         let started = Date()

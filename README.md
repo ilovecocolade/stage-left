@@ -35,7 +35,9 @@ and collects nothing.
   say, and the laptop at a desk with two monitors — and put back when you plug
   in or unplug.
 - **Remembers each monitor.** Settings are tied to the physical display, so a
-  monitor keeps its setting when you unplug and reconnect it. A monitor Stage Left
+  monitor keeps its setting when you unplug and reconnect it — even when macOS
+  hands it a new ID, as it can through another port, a dock or a display
+  utility. A monitor Stage Left
   has never seen starts unselected — handy if you move between desks.
 - **Control Centre button.** One switch to turn staging on and off, in place of
   Apple's Stage Manager button (requires macOS 26 or later; see below).
@@ -164,8 +166,9 @@ Stage Left from anywhere.
 Stage Left makes no network connections and has no analytics. It stores its
 settings in its own preferences and a lock file in
 `~/Library/Application Support/Stage Left`. Saved screen setups keep each
-window's app, title and place in those preferences, on this Mac only; turning
-off "Remember each screen setup" deletes them. It changes
+window's app, title and place in those preferences, on this Mac only, and a
+short log of screen changes (screen names and counts only) beside the lock
+file; turning off "Remember each screen setup" deletes the saved layouts. It changes
 two system settings, and only when asked: Apple's Stage Manager switch (when you
 tell it to turn Stage Manager off) and the Dock's auto-hide (when "Hide the Dock
 while staging" is on — your own value is saved and put back).
@@ -220,7 +223,15 @@ everything: the strip does not list it, the window scanner skips hidden apps, an
 nothing is left to unhide it. So Stage Left keeps a separate ledger, written
 straight to disk, of every app it has hidden, and on every pass brings back
 anything in it that it no longer accounts for. A crash is undone at the next
-launch. Apps you hide yourself with ⌘H are not in the ledger and are left alone.
+launch.
+
+macOS hides an app some time after it is asked to: at once as a rule, but Notes
+can take four seconds. Until macOS says an app has finished hiding, one that is
+still in view is on its way out, not brought back by you. If it was wanted back
+before it had finished, it is unhidden as soon as it has. Quitting waits for
+every app to be back in view, asking again for any that macOS ignored, since a
+request still waiting its turn is lost.
+Apps you hide yourself with ⌘H are not in the ledger and are left alone.
 
 ### Choosing what stays on stage
 
@@ -257,8 +268,11 @@ before.
 
 ### Saved screen setups
 
-`Setups.swift` keys a layout by the set of connected screens. While that set
-stays connected it is saved every 10 seconds, from the window server alone:
+`Setups.swift` keys a layout by the set of connected screens, each known by its
+hardware — maker, model and serial number (`Display.hardwareKey`) — because
+macOS can give the same monitor a different screen ID from one connection to
+the next. AirPlay and Sidecar screens are left out: a TV or iPad nearby is not
+a different desk. While that set stays connected it is saved every 10 seconds, from the window server alone:
 each window's screen, its frame relative to that screen, whether it is on a
 full-screen Space, and the linked groups. Windows that are minimised or hidden
 keep their last saved place. Saving waits until the screens have been steady for
@@ -266,17 +280,29 @@ keep their last saved place. Saving waits until the screens have been steady for
 the windows macOS shuffles while a monitor comes or goes never overwrite a good
 layout.
 
-Three seconds after the screens change to a set with a saved layout, it is put
-back, with staging held still meanwhile: windows tucked into the strip of a
+Five seconds after the screens stop changing to a set with a saved layout — long
+enough for monitors on a dock to finish arriving one by one — it is put back, with staging held still meanwhile: windows tucked into the strip of a
 screen they are leaving come out; windows that should not be full screen, or are
 full screen on the wrong screen, leave it; every other window goes to its
 screen, position and size; then the full-screen ones go back, one at
-a time while macOS animates each. Windows on desktops not in front are not in
+a time while macOS animates each. A Mac woken at another desk is usually still
+locked, and no app says what windows it has then, so both restoring and saving
+wait until it is unlocked. Windows on desktops not in front are not in
 the Accessibility window list, so they are reached by asking the app for its
 elements by number (`_AXUIElementCreateWithRemoteToken`), as AltTab does. A
 window closed since is matched by app and title, so an app quit and reopened
 mostly finds its place. macOS does not let another app move a normal window
-between desktops, so that part of a layout is not restored.
+between desktops, so that part of a layout is not restored. The layout is put
+back a second time four seconds later, in case macOS was still moving windows
+onto a monitor of its own accord.
+
+A restore that leaves a window short of its place must not let the next save
+overwrite that place with wherever the window ended up, or the layout would get
+worse with every move. So each window's frame is noted when a restore finishes,
+and while a window is still there its saved place is kept; moving or resizing
+it by hand saves the new place as usual. Screen changes, restores and the first
+save after each are written to `~/Library/Application Support/Stage
+Left/setups.log`, with screen names and counts but no window titles.
 
 ### The strip and Spaces
 
@@ -285,8 +311,18 @@ or `.stationary`. The first two carried it onto every Space, including
 full-screen apps; the last pinned it in place while a desktop reveal swept the
 real windows away. On top of that it only shows while the window it is staged
 around is on the Space in front of you. The one exception is a stage that has
-emptied: if that window closes, is minimised or goes full screen and leaves its
-desktop with nothing on it, the strip stays there as the way back.
+emptied: if that window closes, is minimised, goes full screen or is moved to
+another screen or desktop, and leaves its desktop with nothing on it, the strip
+stays there as the way back.
+
+Moving a window changes no focus, so nothing announces it. The strip's
+twice-a-second refresh therefore checks that each stage's window, and the
+focused one, are still on the screen they were on. If one has gone, both screens
+are staged again: the one it left keeps its strip, and the one it was put on is
+staged around it. While the mouse button is down the strips are left as they
+are, or dragging a window across a screen would clear that screen's stage. A
+desktop reveal takes windows off the screen too, but Accessibility and the
+window's Space both still say it is where it was.
 
 A panel belongs to the Space it was ordered in on, and one ordered in while a
 swipe is still under way can land on the Space being left — usually a
@@ -385,6 +421,8 @@ to a release build with a plain `./build.sh`.
 | `STAGELEFT_SETUPTEST=1` | Saves this screen setup, moves a PopTest window, restores and checks it returned; needs `Tools/popup-helper.swift partner` running |
 | `STAGELEFT_POPUPTEST=1` | Checks a popup in a linked app keeps the group on stage; needs `Tools/popup-helper.swift` running |
 | `STAGELEFT_PROMPTTEST=1` | Checks a popup from an app with no window on stage, or with no Dock icon, leaves the stage alone; needs `Tools/popup-helper.swift prompt` or `agent` running |
+| `STAGELEFT_HIDETEST=1` | Checks an app that is slow to hide goes into the strip once and stays; needs `Tools/popup-helper.swift slow` and `partner` running |
+| `STAGELEFT_MOVETEST=1` | Moves the staged window to each other screen, in one step and as a drag does, and checks the strip stays; needs `Tools/popup-helper.swift partner` and `spare` running |
 | `STAGELEFT_STRIPDUMP=1` | Reports every strip tile's icon and opacity every 2s |
 | `STAGELEFT_STRANDTEST=A,B` | Fault injection: hides app A (recorded) and B (not), then exits without cleaning up |
 | `STAGELEFT_RESCUE=list` | Lists every minimised window |

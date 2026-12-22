@@ -236,21 +236,23 @@ final class MenuController: NSObject, NSMenuDelegate {
         defer { updateLinkButton(snapshot) }
         // Each desktop has its own strip: after a swipe, list the new one's.
         engine.refreshSpaces()
+        if verifyingNewStrips, engine.restageIfMoved(in: snapshot, among: self.displays) { return }
 
         // Show a strip only where its own stage is: beside the window it is
         // staged around, while that window is on the desktop in front of you,
         // and not while a desktop reveal has swept the windows aside. If that
-        // window has left — closed, or gone full screen — and nothing else is
-        // on this desktop, the strip is the only way back to the rest.
+        // window has left — closed, gone full screen, or moved to another
+        // screen — with nothing to take its place, the strip is the only way
+        // back to the rest.
         func stages() -> [(display: Display, windows: [TuckedWindow])] {
             let showing = snapshot.displaysShowingWindows(among: displays)
             return displays
                 .filter { display in
                     guard !engine.fullScreenDisplays.contains(display.id) else { return false }
+                    if engine.isEmptied(display) { return true }
                     let leadOnScreen = engine.leadWindow(on: display)
                         .map { snapshot.onScreenIDs.contains($0) } ?? false
-                    if leadOnScreen { return showing.contains(display.id) }
-                    return !showing.contains(display.id) && engine.isEmptied(display)
+                    return leadOnScreen && showing.contains(display.id)
                 }
                 .map { (display: $0, windows: engine.tuckedWindows(on: $0)) }
         }
@@ -523,6 +525,12 @@ final class MenuController: NSObject, NSMenuDelegate {
     // never be reachable in a release build, so none of it is compiled there.
 
     private func runDiagnosticHooks() {
+        // The checks finish with exit(), which skips the usual shutdown. Put
+        // every tucked window back first, or the apps this copy hid stay
+        // hidden where the installed app cannot see them.
+        DiagnosticShutdown.controller = self
+        atexit { DiagnosticShutdown.controller?.shutDown() }
+
         let environment = ProcessInfo.processInfo.environment
         if environment["STAGELEFT_LIVETEST"] != nil { LiveTest.run(engine: engine, preferences: prefs) }
         if let argument = environment["STAGELEFT_RESCUE"] { Rescue.run(argument: argument) }
@@ -531,6 +539,8 @@ final class MenuController: NSObject, NSMenuDelegate {
         if environment["STAGELEFT_POPUPTEST"] != nil { PopupTest.run(engine: engine) }
         if environment["STAGELEFT_SETUPTEST"] != nil { SetupTest.run(setups: setups) }
         if environment["STAGELEFT_PROMPTTEST"] != nil { PromptTest.run(engine: engine) }
+        if environment["STAGELEFT_HIDETEST"] != nil { HideTest.run(engine: engine) }
+        if environment["STAGELEFT_MOVETEST"] != nil { MoveTest.run(engine: engine, preferences: prefs) }
         if let target = environment["STAGELEFT_STRANDTEST"] { StrandTest.run(appNamed: target) }
         if environment["STAGELEFT_STRIPDUMP"] != nil {
             Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
@@ -574,3 +584,10 @@ final class MenuController: NSObject, NSMenuDelegate {
     }
     #endif
 }
+
+#if DEBUG
+/// Reached from an exit handler, which cannot capture anything.
+private enum DiagnosticShutdown {
+    static weak var controller: MenuController?
+}
+#endif

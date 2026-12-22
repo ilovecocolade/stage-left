@@ -13,6 +13,8 @@ final class Preferences {
         static let hidesDock = "hidesDockWhileStaging"
         static let linkButton = "showsLinkButton"
         static let setups = "remembersSetups"
+        static let hardware = "screenHardware"
+        static let latest = "latestScreenForHardware"
     }
 
     private let defaults = UserDefaults.standard
@@ -90,19 +92,42 @@ final class Preferences {
         set { defaults.set(newValue, forKey: Key.active) }
     }
 
-    /// Whether Stage Left manages this screen. A screen seen for the first time
-    /// is left alone — plugging in a monitor must never start rearranging
-    /// windows on it unasked.
+    /// Each screen ID's monitor, by `Display.hardwareKey`.
+    private(set) var hardware: [String: String] {
+        get { defaults.dictionary(forKey: Key.hardware) as? [String: String] ?? [:] }
+        set { defaults.set(newValue, forKey: Key.hardware) }
+    }
+
+    /// The ID each monitor was last seen under.
+    private var latest: [String: String] {
+        get { defaults.dictionary(forKey: Key.latest) as? [String: String] ?? [:] }
+        set { defaults.set(newValue, forKey: Key.latest) }
+    }
+
+    /// Whether Stage Left manages this screen. A monitor seen before under
+    /// another ID keeps its setting. One seen for the first time is left alone
+    /// — plugging in a monitor must never start rearranging windows on it
+    /// unasked.
     func state(for display: Display) -> Bool {
+        let previousID = latest[display.hardwareKey]
+        remember(display)
         if let known = states[display.id] { return known }
-        states[display.id] = false
-        names[display.id] = display.name
-        return false
+        let inherited = previousID.flatMap { $0 == display.id ? nil : states[$0] } ?? false
+        states[display.id] = inherited
+        return inherited
     }
 
     func setState(_ enabled: Bool, for display: Display) {
+        remember(display)
         states[display.id] = enabled
-        names[display.id] = display.name
+    }
+
+    /// Records a screen's name and monitor, writing only what has changed:
+    /// this is asked on every pass.
+    private func remember(_ display: Display) {
+        if names[display.id] != display.name { names[display.id] = display.name }
+        if hardware[display.id] != display.hardwareKey { hardware[display.id] = display.hardwareKey }
+        if latest[display.hardwareKey] != display.id { latest[display.hardwareKey] = display.id }
     }
 
     func name(for id: String) -> String? { names[id] }
